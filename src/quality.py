@@ -51,7 +51,9 @@ def _robust_z(s: pd.Series) -> pd.Series:
 
 
 def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
-               as_of: date | None = None, stale_days: int = 120) -> pd.DataFrame:
+               as_of: date | None = None, stale_days: int = 120,
+               rules: set[str] | None = None) -> pd.DataFrame:
+    """Run every rule, or only `rules` when given (e.g. the ones an uploaded file has fields for)."""
     as_of = pd.Timestamp(as_of or date.today())
     issues: list[dict] = []
 
@@ -70,7 +72,7 @@ def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
         lambda r: f"Available {r.available_sf:,.0f} SF > RBA {r.rba_sf:,.0f} SF")
 
     # Rent outliers within submarket + property type (robust z on log rent)
-    rent = p[p.asking_rent_psf.notna()].copy()
+    rent = p[p.asking_rent_psf > 0].copy()
     rent["z"] = rent.groupby(["submarket", "property_type"]).asking_rent_psf.transform(
         lambda s: _robust_z(np.log(s)))
     out_ids = set(rent.loc[rent.z.abs() > 3.5, "property_id"])
@@ -83,8 +85,8 @@ def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
     add((p.building_status == "Existing") & (yb > as_of.year), "STATUS_CONFLICT",
         lambda r: f"Existing but year built {r.year_built} is in the future")
 
-    sold = p[p.last_sale_price.notna()].copy()
-    if len(sold):
+    sold = p[(p.last_sale_price > 0) & (p.rba_sf > 0)].copy()
+    if len(sold) and sold.rba_sf.notna().any():
         sold["ppsf"] = sold.last_sale_price / sold.rba_sf
         sold["z"] = sold.groupby("property_type").ppsf.transform(lambda s: _robust_z(np.log(s)))
         bad = set(sold.loc[sold.z.abs() > 3.5, "property_id"])
@@ -103,6 +105,8 @@ def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
         add(p.property_id.isin(old), "STALE_LISTING", lambda r: "Listing active > 365 days")
 
     df = pd.DataFrame(issues, columns=["property_id", "rule", "detail"])
+    if rules is not None:
+        df = df[df.rule.isin(rules)].reset_index(drop=True)
     if df.empty:
         return df.assign(severity=[], resolver=[], question=[], contact_id=[])
     df["severity"] = df.rule.map(lambda k: RULES[k][0])
@@ -117,7 +121,8 @@ def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
 
     def question(r):
         vals = {k: r[k] for k in ["address", "submarket", "building_status"]}
-        vals.update(available_sf=int(r.available_sf or 0), rba_sf=int(r.rba_sf or 0),
+        vals.update(available_sf=int(r.available_sf) if pd.notna(r.available_sf) else 0,
+                    rba_sf=int(r.rba_sf) if pd.notna(r.rba_sf) else 0,
                     asking_rent_psf=float(r.asking_rent_psf) if pd.notna(r.asking_rent_psf) else 0.0,
                     year_built=r.year_built if pd.notna(r.year_built) else "unknown")
         return RULES[r.rule][2].format(**vals)
@@ -127,10 +132,12 @@ def run_checks(props: pd.DataFrame, listings: pd.DataFrame | None = None,
     return df
 
 
-def quality_scores(props: pd.DataFrame, issues: pd.DataFrame) -> pd.DataFrame:
+def quality_scores(props: pd.DataFrame, issues: pd.DataFrame,
+                   fields: list[str] | None = None) -> pd.DataFrame:
     """Per-property completeness (% required fields present) and quality score (0-100)."""
     out = props[["property_id", "address", "submarket", "property_type"]].copy()
-    out["completeness"] = props[REQUIRED_FIELDS].notna().mean(axis=1).mul(100).round(0)
+    req = [f for f in REQUIRED_FIELDS if fields is None or f in fields] or ["address"]
+    out["completeness"] = props[req].notna().mean(axis=1).mul(100).round(0)
     pen = (issues.assign(w=issues.severity.map(SEVERITY_WEIGHT) * 8)
            .groupby("property_id").w.sum()) if len(issues) else pd.Series(dtype=float)
     out["issues"] = out.property_id.map(issues.groupby("property_id").size()).fillna(0).astype(int) if len(issues) else 0

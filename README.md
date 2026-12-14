@@ -19,6 +19,13 @@ I built this while interviewing for a research consultant role in commercial rea
 | **🗺️ Market Story** | Availability, weighted asking rent, construction pipeline and trailing-12-month sales by submarket, with an auto-written market summary. One toggle shows **why data quality matters**: including the flagged records can make a submarket's average rent wrong by tens of dollars per SF. |
 | **✅ Daily KPIs** | Calls made vs a 50/day target, connect rate, fields updated, updates per connect, and outcomes by contact type. |
 
+## Use your own data
+
+Upload a CSV or Excel property export from the sidebar. Column names don't need to match: the app recognizes common headers (`Property Address`, `RBA`, `Rent/SF/Yr`, `True Owner`, `Leasing Agent Name`, `Total Available Space (SF)`, …) and lets you fix any mapping before loading. It cleans up formatting like `$46.00`, `85,000` or `5k`, can convert monthly rents to annual, and builds a contact list from the owner and leasing names in the file. If a field is missing, the checks that need it are skipped instead of flagging every row. A blank template is in the sidebar too.
+
+Once the file is loaded, every tab works on it: the issue log (with search and CSV export), the call queue and scripts, notes-to-updates, and the market summary. Listing Reviews needs listing-level data (views, leads, photos), so it only runs on the sample data.
+
+![Column mapping](docs/import_mapping.png)
 ![Call queue](docs/call_queue.png)
 ![Market story](docs/market_story.png)
 
@@ -47,6 +54,7 @@ app.py               Streamlit interface (six tabs)
 src/data_gen.py      Synthetic SoCal CRE dataset with planted data-quality problems
 src/quality.py       Data-quality rules, severity, resolver, interview questions, scoring
 src/call_queue.py    Contact prioritization and call scripts
+src/ingest.py        Upload, header matching and cleanup for your own CSV/Excel files
 src/notes_parser.py  Call notes → proposed updates with cited evidence
 src/market.py        Submarket stats, market narrative, listing performance review
 tests/               Unit tests for the core logic
@@ -54,7 +62,7 @@ tests/               Unit tests for the core logic
 
 ## Possible next steps
 
-Upload your own property CSV, add an optional LLM extraction step behind the same confirm-and-cite gate, and track the quality score per market week over week.
+Add an optional LLM extraction step behind the same confirm-and-cite gate, and track the quality score per market week over week.
 
 ---
 Built by **Zacharia Ramlawi** · USC '26 · [LinkedIn](https://linkedin.com/in/zacharia-ramlawi)

@@ -53,3 +53,26 @@ def test_notes_parser_converts_monthly_rent_and_cites_evidence():
     assert props["owner_name"].value == "Tidewater Realty Fund"
     assert props["last_sale_price"].value == 28_500_000
     assert all(p.evidence for p in props.values())
+
+
+def test_import_maps_messy_headers_and_skips_missing_checks(tmp_path):
+    import pandas as pd
+
+    from src.ingest import active_rules, auto_map, normalize, read_file
+
+    f = tmp_path / "export.csv"
+    pd.DataFrame({"Property Address": ["1 A St", "1 A St", "2 B Ave"],
+                  "True Owner": ["X LLC", None, "Y LP"],
+                  "RBA": ["10,000", "10,000", "5k"],
+                  "Rent/SF/Yr": ["$40.00", "", "$41.50"]}).to_csv(f, index=False)
+    raw = read_file(str(f))
+    m = auto_map(list(raw.columns))
+    assert m["address"] == "Property Address" and m["owner_name"] == "True Owner" and m["rba_sf"] == "RBA"
+    props, contacts, provided = normalize(raw, m)
+    assert props.rba_sf.tolist() == [10_000, 10_000, 5_000]
+    assert props.asking_rent_psf.iloc[0] == 40.0
+    rules = active_rules(provided)
+    assert "MISSING_OWNER" in rules and "STALE_VERIFIED" not in rules
+    issues = run_checks(props, None, AS_OF, rules=rules)
+    assert set(issues.rule) == {"MISSING_OWNER", "DUPLICATE_ADDRESS"}
+    assert len(contacts) == 2

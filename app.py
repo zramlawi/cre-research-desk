@@ -13,6 +13,7 @@ import streamlit as st
 
 from src.call_queue import build_queue, call_script
 from src.data_gen import generate
+from src.ingest import FIELDS, active_rules, auto_map, normalize, read_file, template_csv
 from src.market import listing_review, market_story, submarket_stats
 from src.notes_parser import parse_notes
 from src.quality import RULES, quality_scores, run_checks
@@ -39,6 +40,23 @@ def init_state(seed: int = 7) -> None:
     st.session_state.call_log = []
     st.session_state.verify_log = []
     st.session_state.baseline_score = None
+    st.session_state.rules = None      # None = run every check
+    st.session_state.fields = None     # None = every field present
+    st.session_state.source = "Sample data (synthetic)"
+
+
+def load_upload(p: pd.DataFrame, c: pd.DataFrame, provided: set[str], name: str) -> None:
+    st.session_state.props = p
+    st.session_state.contacts = c
+    st.session_state.listings = pd.DataFrame(columns=["listing_id", "property_id", "broker_id", "submarket",
+                                                      "property_type", "space_sf", "asking_rent_psf",
+                                                      "date_listed", "photos", "views_30d", "leads_30d"])
+    st.session_state.call_log = []
+    st.session_state.verify_log = []
+    st.session_state.baseline_score = None
+    st.session_state.rules = active_rules(provided)
+    st.session_state.fields = sorted(provided)
+    st.session_state.source = name
 
 
 if "props" not in st.session_state:
@@ -52,20 +70,63 @@ listings: pd.DataFrame = st.session_state.listings
 with st.sidebar:
     st.title("🏢 CRE Research Desk")
     st.caption("A workbench for keeping commercial real estate data current, accurate and complete.")
+    st.markdown(f"**Data:** {st.session_state.source}")
+    upload = st.file_uploader("Upload your own export (CSV or Excel)", type=["csv", "xlsx", "xls"])
+    st.download_button("⬇ Blank CSV template", template_csv(), "property_template.csv", width="stretch")
     stale_days = st.slider("Re-verify records older than (days)", 30, 365, 120, 15)
     st.divider()
-    if st.button("↺ Reset sample data", width="stretch"):
+    if st.button("↺ Back to sample data", width="stretch"):
         init_state()
         st.rerun()
-    st.download_button("⬇ Property records (CSV)", props.to_csv(index=False), "properties.csv",
+    st.download_button("⬇ Download records (CSV)", props.to_csv(index=False), "properties.csv",
                        width="stretch")
     st.divider()
-    st.caption("All companies, people, phone numbers and records are synthetic, generated for "
-               "demonstration. Data-quality problems are planted on purpose so the workflow "
-               "has something to find.")
+    if st.session_state.source.startswith("Sample"):
+        st.caption("All companies, people, phone numbers and records are synthetic, generated for "
+                   "demonstration. Data-quality problems are planted on purpose so the workflow "
+                   "has something to find.")
+    else:
+        st.caption("Your file stays in this browser session. Nothing is saved after you close the tab.")
 
-issues = run_checks(props, listings, TODAY, stale_days)
-scores = quality_scores(props, issues)
+# ---------------------------------------------------------------- upload + column mapping
+if upload is not None and st.session_state.get("loaded_file") != upload.name:
+    try:
+        raw = read_file(upload)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Couldn't read {upload.name}: {e}")
+        raw = None
+    if raw is not None:
+        st.subheader(f"📥 Map the columns in {upload.name}")
+        st.caption(f"{len(raw):,} rows, {len(raw.columns)} columns. I matched what I could; fix anything "
+                   "that's wrong. Fields your file doesn't have are fine: the checks that need them are skipped.")
+        guess = auto_map(list(raw.columns))
+        none = "— not in file —"
+        mapping, cols = {}, st.columns(3)
+        for i, (field, (label, _)) in enumerate(FIELDS.items()):
+            opts = [none] + list(raw.columns)
+            default = opts.index(guess[field]) if guess[field] in opts else 0
+            pick = cols[i % 3].selectbox(label, opts, index=default, key=f"map_{field}")
+            mapping[field] = None if pick == none else pick
+        rent_col = mapping.get("asking_rent_psf")
+        med = pd.to_numeric(raw[rent_col].astype(str).str.replace(r"[^0-9.]", "", regex=True),
+                            errors="coerce").median() if rent_col else np.nan
+        monthly = st.checkbox("Rents in this file are quoted per month (convert to annual ×12)",
+                              value=bool(pd.notna(med) and med < 8))
+        with st.expander("Preview the file"):
+            st.dataframe(raw.head(20), width="stretch")
+        if not mapping.get("address") and not mapping.get("property_id"):
+            st.warning("Map at least an address or a property ID column so records can be identified.")
+        elif st.button("Load into workbench", type="primary"):
+            p, c, provided = normalize(raw, mapping, monthly)
+            load_upload(p, c, provided, upload.name)
+            st.session_state.loaded_file = upload.name
+            st.rerun()
+        st.stop()
+elif upload is None and st.session_state.get("loaded_file"):
+    st.session_state.loaded_file = None
+
+issues = run_checks(props, listings, TODAY, stale_days, rules=st.session_state.rules)
+scores = quality_scores(props, issues, st.session_state.fields)
 if st.session_state.baseline_score is None:
     st.session_state.baseline_score = scores.quality_score.mean()
 
@@ -112,7 +173,12 @@ with tabs[0]:
     sev = f1.multiselect("Severity", ["High", "Medium", "Low"], ["High", "Medium"])
     rules = f2.multiselect("Rule", sorted(issues.rule.unique()))
     subm = f3.multiselect("Submarket", sorted(props.submarket.unique()))
-    view = issues.merge(props[["property_id", "address", "submarket", "property_type"]], on="property_id")
+    search = st.text_input("Search address, owner or property ID", placeholder="e.g. Wilshire, Holdings, P00123")
+    view = issues.merge(props[["property_id", "address", "submarket", "property_type", "owner_name"]],
+                        on="property_id")
+    if search:
+        hay = view[["property_id", "address", "owner_name"]].astype(object).fillna("").astype(str).agg(" ".join, axis=1)
+        view = view[hay.str.contains(search, case=False, regex=False)]
     if sev:
         view = view[view.severity.isin(sev)]
     if rules:
@@ -123,6 +189,11 @@ with tabs[0]:
     st.dataframe(view[["property_id", "address", "submarket", "property_type", "severity", "rule",
                        "detail", "contact"]], width="stretch", hide_index=True, height=320)
     st.download_button("⬇ Export issue log (CSV for Excel)", view.to_csv(index=False), "issue_log.csv")
+
+    if st.session_state.rules is not None:
+        skipped = sorted(set(RULES) - st.session_state.rules)
+        if skipped:
+            st.caption("Skipped because the file has no matching column: " + ", ".join(skipped))
 
     with st.expander("How the checks work"):
         st.markdown("\n".join(
@@ -145,6 +216,7 @@ with tabs[1]:
         st.dataframe(queue.drop(columns="contact_id").style.format(
             {"sf_at_stake": "{:,.0f}", "responsiveness": "{:.0%}", "priority": "{:.0f}"}),
             width="stretch", height=300)
+        st.download_button("⬇ Export call list (CSV)", queue.drop(columns="contact_id").to_csv(), "call_list.csv")
         unassigned = issues.contact_id.isna().sum()
         if unassigned:
             st.info(f"{unassigned} issues have no contact on file (no owner and no broker). "
@@ -178,66 +250,73 @@ with tabs[2]:
                "to output from an AI research agent.")
 
     flagged = scores[scores.issues > 0].sort_values("quality_score")
-    prop_id = st.selectbox(
-        "Property", flagged.property_id,
-        format_func=lambda pid: f"{pid} · {flagged.set_index('property_id').loc[pid, 'address']} · "
-                                f"{flagged.set_index('property_id').loc[pid, 'submarket']} "
-                                f"(score {flagged.set_index('property_id').loc[pid, 'quality_score']:.0f})")
-    rec = props[props.property_id == prop_id].iloc[0]
-    open_iss = issues[issues.property_id == prop_id]
+    if flagged.empty:
+        st.success("No records with open issues.")
+    else:
+        prop_id = st.selectbox(
+            "Property", flagged.property_id,
+            format_func=lambda pid: f"{pid} · {flagged.set_index('property_id').loc[pid, 'address']} · "
+                                    f"{flagged.set_index('property_id').loc[pid, 'submarket']} "
+                                    f"(score {flagged.set_index('property_id').loc[pid, 'quality_score']:.0f})")
+        rec = props[props.property_id == prop_id].iloc[0]
+        open_iss = issues[issues.property_id == prop_id]
 
-    a, b = st.columns([2, 3])
-    with a:
-        st.markdown("**Current record**")
-        show = rec[["address", "submarket", "property_type", "building_status", "year_built", "rba_sf",
-                    "available_sf", "asking_rent_psf", "owner_name", "last_sale_price", "last_verified"]]
-        st.dataframe(show.astype(str).rename("value"), width="stretch")
-        st.markdown("**Open issues**")
-        for _, r in open_iss.iterrows():
-            st.markdown(esc(f"- `{r.severity}` {r.detail}"))
-    with b:
-        peers = props[(props.submarket == rec.submarket) & (props.property_type == rec.property_type)]
-        mkt_rent = peers.asking_rent_psf.median()
-        mkt_ppsf = (peers.last_sale_price / peers.rba_sf).median()
-        avail = int(rec.rba_sf * 0.12 // 100 * 100)
-        sample = (f"Spoke with the listing broker about {rec.address}. Suite 200 leased last month. "
-                  f"Still {avail:,} SF available, asking ${mkt_rent / 12 * 1.03:.2f}/SF/mo NNN. "
-                  f"Building is {int(rec.rba_sf):,} SF, built in 1987. Owner is Tidewater Realty Fund "
-                  f"after it sold for ${rec.rba_sf * mkt_ppsf / 1e6:.1f}M in the spring.")
-        if st.button("Insert example notes"):
-            st.session_state[f"notes_{prop_id}"] = sample
-        text = st.text_area("Call notes", key=f"notes_{prop_id}", height=140)
-        source = st.selectbox("Source of this information", SOURCES)
-        proposals = parse_notes(text) if text else []
-        if text and not proposals:
-            st.warning("No structured facts found. Try including SF, $/SF, year built, owner or sale price.")
-        accepted = []
-        for i, p in enumerate(proposals):
-            old = rec.get(p.field)
-            old_s = "—" if pd.isna(old) else (f"{old:,.2f}" if isinstance(old, float) else str(old))
-            new_s = (str(p.value) if p.field == "year_built" else f"{p.value:,.2f}" if isinstance(p.value, float)
-                     else f"{p.value:,}" if isinstance(p.value, int) else p.value)
-            ok = st.checkbox(esc(f"**{FIELD_LABELS.get(p.field, p.field)}**: {old_s} → **{new_s}**  "
-                             f"({p.confidence} confidence)"), key=f"acc_{prop_id}_{i}",
-                             value=p.confidence == "High")
-            st.caption(esc(f"Evidence: “{p.evidence}”"))
-            if ok:
-                accepted.append(p)
-        if proposals and st.button(f"Apply {len(accepted)} confirmed update(s)", type="primary",
-                                   disabled=not accepted):
-            before = scores.set_index("property_id").loc[prop_id, "quality_score"]
-            ix = props.index[props.property_id == prop_id]
-            for p in accepted:
-                props.loc[ix, p.field] = p.value
-                st.session_state.verify_log.append(dict(
-                    time=datetime.now().strftime("%H:%M"), property_id=prop_id, address=rec.address,
-                    field=p.field, old=None if pd.isna(rec.get(p.field)) else str(rec.get(p.field)),
-                    new=str(p.value), source=source, evidence=p.evidence))
-            props.loc[ix, "last_verified"] = pd.Timestamp(TODAY)
-            st.session_state.props = props
-            after = quality_scores(props, run_checks(props, listings, TODAY, stale_days)) \
-                .set_index("property_id").loc[prop_id, "quality_score"]
-            st.success(f"Record updated and re-verified. Quality score {before:.0f} → {after:.0f}.")
+        a, b = st.columns([2, 3])
+        with a:
+            st.markdown("**Current record**")
+            show = rec[["address", "submarket", "property_type", "building_status", "year_built", "rba_sf",
+                        "available_sf", "asking_rent_psf", "owner_name", "last_sale_price", "last_verified"]]
+            st.dataframe(show.astype(str).rename("value"), width="stretch")
+            st.markdown("**Open issues**")
+            for _, r in open_iss.iterrows():
+                st.markdown(esc(f"- `{r.severity}` {r.detail}"))
+        with b:
+            peers = props[(props.submarket == rec.submarket) & (props.property_type == rec.property_type)]
+            mkt_rent = peers.asking_rent_psf.median()
+            mkt_ppsf = (peers.last_sale_price / peers.rba_sf).median()
+            rba = rec.rba_sf if pd.notna(rec.rba_sf) else 60_000
+            mkt_rent = mkt_rent if pd.notna(mkt_rent) else 36.0
+            mkt_ppsf = mkt_ppsf if pd.notna(mkt_ppsf) else 450.0
+            avail = int(rba * 0.12 // 100 * 100)
+            sample = (f"Spoke with the listing broker about {rec.address}. Suite 200 leased last month. "
+                      f"Still {avail:,} SF available, asking ${mkt_rent / 12 * 1.03:.2f}/SF/mo NNN. "
+                      f"Building is {int(rba):,} SF, built in 1987. Owner is Tidewater Realty Fund "
+                      f"after it sold for ${rba * mkt_ppsf / 1e6:.1f}M in the spring.")
+            if st.button("Insert example notes"):
+                st.session_state[f"notes_{prop_id}"] = sample
+            text = st.text_area("Call notes", key=f"notes_{prop_id}", height=140)
+            source = st.selectbox("Source of this information", SOURCES)
+            proposals = parse_notes(text) if text else []
+            if text and not proposals:
+                st.warning("No structured facts found. Try including SF, $/SF, year built, owner or sale price.")
+            accepted = []
+            for i, p in enumerate(proposals):
+                old = rec.get(p.field)
+                old_s = "—" if pd.isna(old) else (f"{old:,.2f}" if isinstance(old, float) else str(old))
+                new_s = (str(p.value) if p.field == "year_built" else f"{p.value:,.2f}" if isinstance(p.value, float)
+                         else f"{p.value:,}" if isinstance(p.value, int) else p.value)
+                ok = st.checkbox(esc(f"**{FIELD_LABELS.get(p.field, p.field)}**: {old_s} → **{new_s}**  "
+                                 f"({p.confidence} confidence)"), key=f"acc_{prop_id}_{i}",
+                                 value=p.confidence == "High")
+                st.caption(esc(f"Evidence: “{p.evidence}”"))
+                if ok:
+                    accepted.append(p)
+            if proposals and st.button(f"Apply {len(accepted)} confirmed update(s)", type="primary",
+                                       disabled=not accepted):
+                before = scores.set_index("property_id").loc[prop_id, "quality_score"]
+                ix = props.index[props.property_id == prop_id]
+                for p in accepted:
+                    props.loc[ix, p.field] = p.value
+                    st.session_state.verify_log.append(dict(
+                        time=datetime.now().strftime("%H:%M"), property_id=prop_id, address=rec.address,
+                        field=p.field, old=None if pd.isna(rec.get(p.field)) else str(rec.get(p.field)),
+                        new=str(p.value), source=source, evidence=p.evidence))
+                props.loc[ix, "last_verified"] = pd.Timestamp(TODAY)
+                st.session_state.props = props
+                after = quality_scores(props, run_checks(props, listings, TODAY, stale_days,
+                                                         rules=st.session_state.rules), st.session_state.fields) \
+                    .set_index("property_id").loc[prop_id, "quality_score"]
+                st.success(f"Record updated and re-verified. Quality score {before:.0f} → {after:.0f}.")
 
 # ================================================================ 4. LISTING REVIEWS
 with tabs[3]:
@@ -245,31 +324,35 @@ with tabs[3]:
     st.caption("Prep for a client check-in: how each listing compares with similar space in its "
                "submarket, and what would help it perform better.")
     broker_ids = listings.broker_id.dropna().unique()
-    bk = st.selectbox("Broker", sorted(broker_ids, key=lambda x: contact_name.get(x, x)),
-                      format_func=lambda x: contact_name.get(x, x))
-    rev = listing_review(listings, props, bk, TODAY)
-    if rev.empty:
-        st.info("No active listings for this broker.")
+    if not len(broker_ids):
+        st.info("This needs listing-level data (views, leads, photos, date listed), which a property "
+                "export doesn't include. Switch back to the sample data to see it.")
     else:
-        c = st.columns(4)
-        c[0].metric("Active listings", len(rev))
-        c[1].metric("Total SF marketed", f"{rev.space_sf.sum():,.0f}")
-        c[2].metric("Need attention", int((rev.health == "Needs attention").sum()))
-        c[3].metric("Leads (30d)", int(rev.leads_30d.sum()))
-        st.dataframe(rev.drop(columns="flags").style.format(
-            {"space_sf": "{:,.0f}", "asking_rent_psf": "${:,.2f}", "rent_median": "${:,.2f}",
-             "dom_median": "{:.0f}"}).map(
-            lambda v: {"Needs attention": "background-color:#f8d7da", "Watch": "background-color:#fff3cd",
-                       "Healthy": "background-color:#d4edda"}.get(v, ""), subset=["health"]),
-            width="stretch", hide_index=True)
-        st.markdown("##### Talking points for the call")
-        pts = [f"- **{r.address}** ({r.space_sf:,} SF): " + "; ".join(r["flags"])
-               for _, r in rev.iterrows() if len(r["flags"])]
-        st.markdown(esc("\n".join(pts)) if pts else "All listings are performing in line with the market. "
-                    "Good moment to ask about upcoming availabilities.")
-        if any(len(f) for f in rev["flags"]):
-            st.caption("Product training angle: show the broker the listing analytics so they can track "
-                       "views and leads themselves. If they want more exposure, loop in Sales.")
+        bk = st.selectbox("Broker", sorted(broker_ids, key=lambda x: contact_name.get(x, x)),
+                          format_func=lambda x: contact_name.get(x, x))
+        rev = listing_review(listings, props, bk, TODAY)
+        if rev.empty:
+            st.info("No active listings for this broker.")
+        else:
+            c = st.columns(4)
+            c[0].metric("Active listings", len(rev))
+            c[1].metric("Total SF marketed", f"{rev.space_sf.sum():,.0f}")
+            c[2].metric("Need attention", int((rev.health == "Needs attention").sum()))
+            c[3].metric("Leads (30d)", int(rev.leads_30d.sum()))
+            st.dataframe(rev.drop(columns="flags").style.format(
+                {"space_sf": "{:,.0f}", "asking_rent_psf": "${:,.2f}", "rent_median": "${:,.2f}",
+                 "dom_median": "{:.0f}"}).map(
+                lambda v: {"Needs attention": "background-color:#f8d7da", "Watch": "background-color:#fff3cd",
+                           "Healthy": "background-color:#d4edda"}.get(v, ""), subset=["health"]),
+                width="stretch", hide_index=True)
+            st.markdown("##### Talking points for the call")
+            pts = [f"- **{r.address}** ({r.space_sf:,} SF): " + "; ".join(r["flags"])
+                   for _, r in rev.iterrows() if len(r["flags"])]
+            st.markdown(esc("\n".join(pts)) if pts else "All listings are performing in line with the market. "
+                        "Good moment to ask about upcoming availabilities.")
+            if any(len(f) for f in rev["flags"]):
+                st.caption("Product training angle: show the broker the listing analytics so they can track "
+                           "views and leads themselves. If they want more exposure, loop in Sales.")
 
 # ================================================================ 5. MARKET STORY
 with tabs[4]:

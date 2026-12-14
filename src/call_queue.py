@@ -47,7 +47,8 @@ def call_script(contact: pd.Series, issues: pd.DataFrame, props: pd.DataFrame) -
     """Investigative interview script for one contact."""
     mine = issues[issues.contact_id == contact.contact_id].merge(
         props[["property_id", "address"]], on="property_id")
-    first = contact["name"].split()[0]
+    generic = contact["name"] in ("Ownership contact", "Leasing contact") or not isinstance(contact["name"], str)
+    first = "there" if generic else contact["name"].split()[0]
     lines = [
         f"**Opener:** Hi {first}, this is [your name], a research consultant. I'm updating our "
         f"records on {mine.property_id.nunique()} of your properties and want to make sure your "

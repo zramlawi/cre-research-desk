@@ -45,7 +45,7 @@ def market_story(stats: pd.DataFrame, ptype: str) -> str:
     pipe = stats.loc[stats.pipeline_pct_inventory.idxmax()]
     vol = stats.sales_volume_12m.sum()
     parts = [
-        f"**{ptype}** across the tracked Southern California submarkets totals "
+        f"**{ptype}** across the submarkets in this dataset totals "
         f"{tot_inv / 1e6:,.1f}M SF, with {rate:.1f}% currently available.",
         f"{tight.submarket} is the tightest submarket at {tight.availability_rate:.1f}% availability, "
         f"while {loose.submarket} has the most room for tenants at {loose.availability_rate:.1f}%.",
