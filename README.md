@@ -2,6 +2,8 @@
 
 **A workbench for keeping commercial real estate data current, accurate and complete.**
 
+🔗 **Live app: [cre-research-desk.streamlit.app](https://cre-research-desk.streamlit.app)**
+
 I built this while interviewing for a research consultant role in commercial real estate to show how I'd approach the work. It covers finding bad or stale records, planning a day of calls to brokers and owners, turning call notes into verified updates, reviewing listing performance with clients, and writing up what the data says about a market.
 
 > All companies, people, phone numbers and properties are **synthetic**. The generator plants realistic data problems (missing owners, rent typos, duplicate records, stale construction statuses) so the workflow has something to find.
